@@ -5840,6 +5840,9 @@ function startRun(mode, level) {
   Game.bossDeathSeq = null;
   Game.victorySeq = null;
   Game.bgScroll = 0;
+  // Time-of-day cycle starts in mid-morning so endless runs open in daylight
+  // and progress toward dusk/night as the run goes long.
+  Game.todPhase = 0.18;
   Game.combo = 0;
   Game.comboT = 0;
   Game.comboBest = 0;
@@ -7672,6 +7675,7 @@ function update(dt) {
   Game.score += Game.speed * dt * 0.05 * nitroMul;
   Game.laneOffset = (Game.laneOffset + Game.speed * dt * nitroMul) % 60;
   Game.bgScroll += Game.speed * dt * 0.3 * nitroMul;
+  updateTimeOfDay(dt);
   Game.shake = Math.max(0, Game.shake - dt * 2.4);
   Game.flash = Math.max(0, Game.flash - dt * 3);
   if (Game.muzzleT > 0) Game.muzzleT -= dt;
@@ -9018,6 +9022,73 @@ function splashDamage(x, y, r, dmg) {
 // ============================================================
 // RENDER
 // ============================================================
+// ============================================================
+// Dynamic time-of-day cycle (environmental framework — Slice 2).
+// A continuous day phase drives a full-screen colour grade (dawn → day →
+// dusk → night) AND the existing Game.isNight pipeline (stars, moon, head-
+// light cones, palettes), so endless runs get a seamless sense of time
+// elapsed without any new UI. Authored-lighting modes (campaign, gauntlet,
+// iron throne, boss rush) and night-forcing mutators are left untouched.
+// ============================================================
+const TOD_CYCLE_SECONDS = 150;            // one full dawn→night cycle
+const TOD_MODES = { classic:1, winding:1, timeattack:1, zombie:1, wastelandrun:1, daily:1, extraction:1, custom:1 };
+const TOD_NIGHT_FORCING_MUTATORS = { blackout:1, nightonly:1, graveyardshift:1 };
+// Keyframes around the cycle: p = phase (0=midnight, 0.5=noon), c = wash RGB,
+// a = wash alpha. Interpolated each frame for a smooth grade.
+const TOD_KEYS = [
+  { p:0.00, c:[16,20,54],   a:0.40 },   // midnight — deep indigo
+  { p:0.12, c:[255,120,48], a:0.19 },   // dawn — warm orange
+  { p:0.26, c:[255,238,205],a:0.05 },   // morning — soft warm
+  { p:0.50, c:[255,250,235],a:0.00 },   // noon — clear
+  { p:0.66, c:[255,98,56],  a:0.21 },   // dusk — hot orange
+  { p:0.80, c:[64,42,96],   a:0.31 },   // evening — violet
+  { p:1.00, c:[16,20,54],   a:0.40 },   // midnight
+];
+
+function todActive() {
+  return Game && Game.state === 'playing' && !!TOD_MODES[Game.mode]
+    && !(Game.runMutators && Game.runMutators.some(m => TOD_NIGHT_FORCING_MUTATORS[m.id]));
+}
+// 0 at midnight (phase 0/1), 1 at noon (phase 0.5).
+function todDaylight() {
+  return 0.5 - 0.5 * Math.cos(((Game && Game.todPhase) || 0) * Math.PI * 2);
+}
+function updateTimeOfDay(dt) {
+  if (!todActive()) return;
+  Game.todPhase = (((Game.todPhase || 0) + dt / TOD_CYCLE_SECONDS) % 1 + 1) % 1;
+  // Flip the existing night pipeline near deep twilight. The threshold is low
+  // enough that the binary sky-gradient swap happens while the grade wash is
+  // already dark, masking the transition.
+  const night = todDaylight() < 0.20;
+  if (night !== Game.isNight) Game.isNight = night;
+}
+function _todSample() {
+  const p = (((Game && Game.todPhase) || 0) % 1 + 1) % 1;
+  let a = TOD_KEYS[0], b = TOD_KEYS[TOD_KEYS.length - 1];
+  for (let i = 0; i < TOD_KEYS.length - 1; i++) {
+    if (p >= TOD_KEYS[i].p && p <= TOD_KEYS[i + 1].p) { a = TOD_KEYS[i]; b = TOD_KEYS[i + 1]; break; }
+  }
+  const f = clamp((p - a.p) / Math.max(1e-4, b.p - a.p), 0, 1);
+  return {
+    r: (a.c[0] + (b.c[0] - a.c[0]) * f) | 0,
+    g: (a.c[1] + (b.c[1] - a.c[1]) * f) | 0,
+    b: (a.c[2] + (b.c[2] - a.c[2]) * f) | 0,
+    a: a.a + (b.a - a.a) * f,
+  };
+}
+function drawTimeOfDayGrade() {
+  if (!todActive()) return;
+  const s = _todSample();
+  if (s.a <= 0.002) return;
+  // Vertical gradient — a touch heavier at the top (sky) than at the road.
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0,    `rgba(${s.r},${s.g},${s.b},${(s.a * 1.15).toFixed(3)})`);
+  g.addColorStop(0.55, `rgba(${s.r},${s.g},${s.b},${s.a.toFixed(3)})`);
+  g.addColorStop(1,    `rgba(${s.r},${s.g},${s.b},${(s.a * 0.72).toFixed(3)})`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
 function drawBackground() {
   const t = activeBiomeTheme();
   // sky / ground gradient — cached and only rebuilt when size or
@@ -10190,7 +10261,10 @@ function drawClassicRoadOverlays() {
     const reachY = horizonY + (H - horizonY) * 0.18;
     const coneCx = (apexX + (apexX + sweep * 120) * 0.85) / 2;
     const coneCy = (apexY + reachY) / 2;
-    const coneR  = (apexY - reachY) * -1.1; // distance from player to mid
+    // Radius = distance from player up to the cone's reach point. Must stay
+    // positive — apexY (near the bottom) is below reachY, so take the absolute
+    // value and floor it (a negative r1 throws on createRadialGradient).
+    const coneR  = Math.max(48, Math.abs(apexY - reachY) * 1.1);
     const grad = ctx.createRadialGradient(coneCx, coneCy + 30, 8, coneCx, coneCy, coneR);
     grad.addColorStop(0,    'rgba(255,240,200,0.40)');
     grad.addColorStop(0.45, 'rgba(255,230,170,0.18)');
@@ -14883,6 +14957,9 @@ function render() {
     if (Game.mode === 'classic') drawClassicEdgeFringe();
     // ── Phase 5C + 6C: Biome colour grading
     if (Game.state === 'playing' || Game.state === 'replay') drawBiomeColorGrade();
+    // ── Slice 2: dynamic time-of-day grade (endless modes). Sits over the
+    // world + biome grade, under the vignette/cinematic/HUD layers.
+    if (Game.state === 'playing' || Game.state === 'replay') drawTimeOfDayGrade();
 
     // vignette (cached gradient — rebuilt on resize)
     ctx.fillStyle = VIGNETTE_PLAY;
